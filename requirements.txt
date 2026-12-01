@@ -1,0 +1,6 @@
+streamlit>=1.40
+pandas>=2.1
+requests>=2.31
+python-dotenv>=1.0
+anthropic>=2.16
+pillow>=10.0

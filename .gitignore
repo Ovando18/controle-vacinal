@@ -1,0 +1,22 @@
+# Segredos e dados locais (contêm dados de saúde — nunca versionar)
+.env
+*.db
+*.db-journal
+.streamlit/secrets.toml
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+
+# Logs e uploads
+logs/
+uploads/
+
+# Sistema / editores
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
