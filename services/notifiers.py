@@ -47,6 +47,15 @@ def dry_run_padrao() -> bool:
     return _env_bool("ALERTAS_DRY_RUN", True)
 
 
+def mascarar(destinatario: str) -> str:
+    """'11987654321' -> '*******4321'; 'ana@x.com' -> 'a**@x.com' (para logs)."""
+    d = destinatario or ""
+    if "@" in d:
+        usuario, dominio = d.split("@", 1)
+        return (usuario[:1] + "*" * max(len(usuario) - 1, 2)) + "@" + dominio
+    return "*" * max(len(d) - 4, 0) + d[-4:]
+
+
 @dataclass
 class ResultadoEnvio:
     sucesso: bool
@@ -76,13 +85,13 @@ class Notificador(ABC):
         if not destinatario:
             return ResultadoEnvio(False, self.dry_run, self.canal, "", "Destinatário não informado")
         if self.dry_run:
-            logger.info("[DRY-RUN][%s] para=%s assunto=%s\n%s", self.canal, destinatario, assunto, mensagem)
+            logger.info("[DRY-RUN][%s] para=%s assunto=%s\n%s", self.canal, mascarar(destinatario), assunto, mensagem)
             return ResultadoEnvio(True, True, self.canal, destinatario, "Simulação: nenhuma mensagem foi enviada")
         try:
             detalhe = self._enviar_real(destinatario, assunto, mensagem)
             return ResultadoEnvio(True, False, self.canal, destinatario, detalhe or "OK")
         except Exception as exc:  # noqa: BLE001 — erro deve virar log, não derrubar a rotina
-            logger.error("Falha ao enviar via %s para %s: %s", self.canal, destinatario, exc)
+            logger.error("Falha ao enviar via %s para %s: %s", self.canal, mascarar(destinatario), exc)
             return ResultadoEnvio(False, False, self.canal, destinatario, f"{type(exc).__name__}: {exc}")
 
     @abstractmethod

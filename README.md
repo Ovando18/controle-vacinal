@@ -8,6 +8,16 @@ Painel em **Python + Streamlit + SQLite** para acompanhar a vacinação infantil
 > Caderneta de Vacinação oficial, a avaliação de um profissional de saúde nem as atualizações vigentes
 > do Programa Nacional de Imunizações (PNI/Ministério da Saúde).
 
+## 🔐 Login e acesso
+
+- Cada pessoa entra com **e-mail e senha** (guardada com PBKDF2-SHA256, 600 mil iterações).
+- **Administrador**: vê todos os perfis, cria contas (com senha temporária), troca papéis e define o dono de
+  cada perfil. **Responsável**: vê e edita apenas os perfis dos quais é dono.
+- **Primeiro acesso:** sem nenhuma conta, o app pede a criação do administrador. Defina `ADMIN_EMAIL` para
+  que só esse e-mail possa fazê-lo.
+- `CADASTRO_ABERTO=true` deixa os responsáveis criarem a própria conta; o padrão (`false`) é só o administrador.
+- 5 senhas erradas seguidas bloqueiam o e-mail por 5 minutos. A sessão vale até fechar ou recarregar a aba.
+
 ## Perfis e cadernetas (até 4 crianças)
 
 - Um **perfil** reúne o responsável, os contatos (WhatsApp/e-mail) e o canal de alerta.
@@ -50,16 +60,19 @@ controle-vacinal/
 ├── app.py                      # Interface Streamlit (somente UI)
 ├── seed.py                     # perfis e crianças fictícias para teste
 ├── data/calendario_vacinal.json
-├── database/db.py              # SQLite: perfis, crianças, registros, log + migração
+├── database/db.py              # SQLite (local) ou PostgreSQL (DATABASE_URL) + migrações
 ├── services/
 │   ├── __init__.py             # AVISO_SAUDE
 │   ├── vacina_service.py       # Motor puro: cronograma e status
 │   ├── alerta_service.py       # Rotina diária (CLI) + idempotência
 │   ├── notifiers.py            # WhatsApp (Evolution/Twilio/Meta) e SMTP, dry-run por padrão
 │   ├── leitura_carteira.py     # Leitura da foto da caderneta com IA + validação
+│   ├── auth_service.py         # Login, senhas e acesso por perfil
 │   └── validacao.py            # Normalização de WhatsApp/e-mail
 ├── tests/                      # unittest (a IA é simulada; nenhuma chamada real)
-├── .github/workflows/testes.yml  # CI no GitHub Actions
+├── .github/workflows/testes.yml    # CI: testes em SQLite e PostgreSQL
+├── .github/workflows/alertas.yml   # alertas diários agendados (nuvem)
+├── .streamlit/secrets.toml.example # modelo dos Secrets do Streamlit Cloud
 ├── requirements.txt
 └── .env.example
 ```
@@ -122,9 +135,12 @@ python -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
 cp .env.example .env          # opcional — sem .env tudo roda em simulação
-python seed.py --reset        # 2 perfis fictícios (3 crianças + 1 vaga livre; 1 criança)
+python seed.py --reset        # 2 perfis fictícios + 3 contas de demonstração
 streamlit run app.py          # http://localhost:8501
 ```
+
+Contas criadas pelo seed (senha `Demo1234`, **somente para teste local**): `admin@example.com` (administrador),
+`mariana.souza@example.com` (Família Souza) e `carlos.oliveira@example.com` (Família Oliveira).
 
 Rotina de alertas pela linha de comando:
 
@@ -136,7 +152,8 @@ python -m services.alerta_service --data 2026-12-15   # simula outra data
 python -m services.alerta_service --perfil 1          # apenas um perfil
 ```
 
-Testes: `python -m unittest -v`
+Testes: `python -m unittest -v` (para incluir o PostgreSQL, defina
+`TEST_DATABASE_URL=postgresql://...` apontando para um banco **de teste**, que é apagado a cada teste).
 
 ### Envio real
 
@@ -146,7 +163,9 @@ Na **Meta Cloud API**, mensagens iniciadas pela empresa fora da janela de 24h ex
 
 ## Agendamento diário
 
-**Linux/macOS (cron)** — todo dia às 08:05:
+**Na nuvem:** use o GitHub Actions (seção *Publicar no Streamlit Community Cloud*, passo 4).
+
+**No seu computador — Linux/macOS (cron)** — todo dia às 08:05:
 
 ```cron
 5 8 * * * cd /caminho/controle-vacinal && .venv/bin/python -m services.alerta_service >> logs/alertas.log 2>&1
@@ -162,15 +181,43 @@ schtasks /Create /TN "AlertasVacinacao" /SC DAILY /ST 08:05 /TR "cmd /c cd /d C:
 
 O código de saída é `1` quando houve erro de envio, útil para monitoramento.
 
+## Publicar no Streamlit Community Cloud
+
+O disco do Streamlit Cloud é **apagado** quando o app reinicia, e ele não roda tarefas agendadas. Por isso, na
+nuvem: dados num **PostgreSQL** externo, app no **Streamlit Cloud** e alertas no **GitHub Actions**, todos
+apontando para o mesmo banco.
+
+**1. Banco PostgreSQL (gratuito)** — crie um projeto no [Neon](https://neon.tech) ou no
+[Supabase](https://supabase.com) e copie a *connection string* (`postgresql://...`).
+- Neon: use a string exibida no painel (já vem com `?sslmode=require`).
+- Supabase: em *Connect*, use a do **Session pooler** (a conexão direta é só IPv6 e pode não funcionar
+  no Streamlit Cloud).
+- As tabelas são criadas sozinhas na primeira conexão.
+
+**2. App no Streamlit Cloud** — em [share.streamlit.io](https://share.streamlit.io), *Create app* →
+repositório `Ovando18/controle-vacinal`, branch `main`, arquivo `app.py`. Em *Advanced settings*, escolha
+Python 3.13 e cole em **Secrets** o conteúdo de `.streamlit/secrets.toml.example` preenchido (no mínimo
+`DATABASE_URL` e `ADMIN_EMAIL`). Clique em *Deploy*.
+
+**3. Primeiro acesso** — abra o app, crie a conta de administrador com o e-mail de `ADMIN_EMAIL`, depois
+crie as contas dos responsáveis em **🛡️ Usuários** e defina o dono de cada perfil em **👨‍👩‍👧 Perfil**.
+Nas configurações de compartilhamento do Streamlit, deixe o app **privado** (só e-mails convidados), como
+uma segunda barreira além do login.
+
+**4. Alertas diários (GitHub Actions)** — no GitHub, *Settings → Secrets and variables → Actions*:
+- *Secrets*: `DATABASE_URL` (o mesmo do passo 1) e as credenciais que usar (`EVOLUTION_API_URL`,
+  `EVOLUTION_INSTANCE`, `EVOLUTION_API_KEY`, `TWILIO_*`, `META_*`, `SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`,
+  `SMTP_PASSWORD`, `SMTP_FROM`);
+- *Variables*: `ALERTAS_DRY_RUN` = `false` para enviar de verdade (sem ela, roda em simulação) e,
+  se for o caso, `WHATSAPP_PROVIDER`.
+
+O workflow `.github/workflows/alertas.yml` roda todo dia às 08:07 (Brasília). Para testar na hora: aba
+*Actions → Alertas diários → Run workflow*. O log mostra só totais, sem nomes ou telefones.
+
+**Não rode** `python seed.py` com `DATABASE_URL` de produção: as contas de demonstração têm senha conhecida.
+O `--reset` num PostgreSQL exige `--confirmo-apagar-banco-remoto`.
+
 ## Publicar no GitHub
 
-O projeto já é um repositório git com commit inicial na branch `main`. Crie um repositório **vazio** no
-GitHub (sem README/licença) e rode:
-
-```bash
-git remote add origin https://github.com/SEU-USUARIO/controle-vacinal.git
-git push -u origin main
-```
-
-O `.gitignore` já exclui `.env` (credenciais) e `*.db` (dados de saúde). O workflow
-`.github/workflows/testes.yml` roda os testes a cada push.
+Repositório: https://github.com/Ovando18/controle-vacinal. O `.gitignore` exclui `.env` (credenciais),
+`*.db` (dados de saúde) e `.streamlit/secrets.toml`. O workflow `testes.yml` roda os testes a cada push.

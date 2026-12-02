@@ -48,6 +48,7 @@ from services.vacina_service import (
     calcular_cronograma,
     descrever_prazo,
     filtrar_pendencias,
+    hoje_local,
     idade_formatada,
     para_data,
 )
@@ -204,7 +205,7 @@ def planejar_alertas(
     A mensagem contém apenas as doses ainda NÃO notificadas na janela; se todas
     já foram, mostra o conjunto completo (útil para pré-visualização).
     """
-    hoje = para_data(hoje) if hoje else date.today()
+    hoje = para_data(hoje) if hoje else hoje_local()
     modo = modo or ("dry-run" if dry_run_padrao() else "real")
     registros = db.registros_por_crianca(db_path)
     criancas = db.listar_criancas(perfil_id, db_path)
@@ -271,7 +272,7 @@ def executar_rotina(
     perfil_id: Optional[int] = None,
 ) -> RelatorioExecucao:
     """Varre pendências do dia e dispara as notificações necessárias."""
-    hoje = para_data(hoje) if hoje else date.today()
+    hoje = para_data(hoje) if hoje else hoje_local()
     notificadores = notificadores or criar_notificadores(dry_run=dry_run)
     modo = next(iter(notificadores.values())).modo
     rel = RelatorioExecucao(hoje, modo)
@@ -335,15 +336,19 @@ def main(argv: Optional[list[str]] = None) -> int:
     grupo.add_argument("--real", action="store_true", help="força envio real (requer credenciais no .env)")
     parser.add_argument("--data", help="data de referência AAAA-MM-DD (padrão: hoje)")
     parser.add_argument("--perfil", type=int, help="processa apenas o perfil com este id")
-    parser.add_argument("--db", help="caminho do banco SQLite (padrão: VACINA_DB_PATH ou vacinas.db)")
+    parser.add_argument("--db", help="arquivo SQLite ou URL postgresql:// (padrão: DATABASE_URL ou vacinas.db)")
+    parser.add_argument("--resumo", action="store_true",
+                        help="imprime só os totais, sem nomes, telefones ou mensagens (use em logs compartilhados)")
     args = parser.parse_args(argv)
 
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    logging.basicConfig(level=logging.WARNING if args.resumo else logging.INFO,
+                        format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     dry_run = True if args.dry_run else (False if args.real else None)
     rel = executar_rotina(hoje=args.data, dry_run=dry_run, db_path=args.db, perfil_id=args.perfil)
     print(rel.resumo())
-    for linha in rel.detalhes:
-        print("  " + linha)
+    if not args.resumo:
+        for linha in rel.detalhes:
+            print("  " + linha)
     return 1 if rel.erros else 0
 
 

@@ -1,0 +1,65 @@
+name: Alertas diários
+
+# Roda a rotina de alertas todo dia, lendo o mesmo banco PostgreSQL do app publicado.
+# Configure em Settings → Secrets and variables → Actions:
+#   Secrets:   DATABASE_URL (obrigatório) e as credenciais de WhatsApp/SMTP que usar
+#   Variables: ALERTAS_DRY_RUN = false  (para enviar de verdade; padrão: simulação)
+on:
+  schedule:
+    - cron: "7 11 * * *"   # 08:07 em Brasília (11:07 UTC)
+  workflow_dispatch:
+    inputs:
+      modo:
+        description: "Modo de envio"
+        type: choice
+        options: [padrao, dry-run, real]
+        default: padrao
+
+concurrency:
+  group: alertas-diarios
+  cancel-in-progress: false
+
+jobs:
+  alertas:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      DATABASE_URL: ${{ secrets.DATABASE_URL }}
+      APP_TZ: ${{ vars.APP_TZ || 'America/Sao_Paulo' }}
+      ALERTAS_DRY_RUN: ${{ vars.ALERTAS_DRY_RUN || 'true' }}
+      WHATSAPP_PROVIDER: ${{ vars.WHATSAPP_PROVIDER || 'evolution' }}
+      EVOLUTION_API_URL: ${{ secrets.EVOLUTION_API_URL }}
+      EVOLUTION_INSTANCE: ${{ secrets.EVOLUTION_INSTANCE }}
+      EVOLUTION_API_KEY: ${{ secrets.EVOLUTION_API_KEY }}
+      TWILIO_ACCOUNT_SID: ${{ secrets.TWILIO_ACCOUNT_SID }}
+      TWILIO_AUTH_TOKEN: ${{ secrets.TWILIO_AUTH_TOKEN }}
+      TWILIO_WHATSAPP_FROM: ${{ secrets.TWILIO_WHATSAPP_FROM }}
+      META_WHATSAPP_TOKEN: ${{ secrets.META_WHATSAPP_TOKEN }}
+      META_PHONE_NUMBER_ID: ${{ secrets.META_PHONE_NUMBER_ID }}
+      SMTP_HOST: ${{ secrets.SMTP_HOST }}
+      SMTP_PORT: ${{ secrets.SMTP_PORT }}
+      SMTP_USER: ${{ secrets.SMTP_USER }}
+      SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
+      SMTP_FROM: ${{ secrets.SMTP_FROM }}
+      MODO: ${{ inputs.modo }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+      - run: pip install -r requirements.txt
+      - name: Verificar configuração
+        run: |
+          if [ -z "$DATABASE_URL" ]; then
+            echo "::error::Configure o secret DATABASE_URL (o mesmo banco PostgreSQL do app publicado)."
+            exit 1
+          fi
+      - name: Executar rotina de alertas
+        # --resumo: o log mostra só totais (sem nomes, telefones ou mensagens)
+        run: |
+          case "$MODO" in
+            dry-run) python -m services.alerta_service --resumo --dry-run ;;
+            real)    python -m services.alerta_service --resumo --real ;;
+            *)       python -m services.alerta_service --resumo ;;
+          esac

@@ -1,14 +1,17 @@
 """Testes dos serviços (stdlib unittest — rode com `python -m unittest -v`)."""
 from __future__ import annotations
 
+import os
 import sqlite3
 import tempfile
 import unittest
+from unittest import mock
 from datetime import date, timedelta
 from pathlib import Path
 
 from database import db
 from services import AVISO_SAUDE, alerta_service
+from services import auth_service as auth
 from services.notifiers import EmailNotifier, WhatsAppNotifier
 from services.vacina_service import (
     APLICADA, ATRASADA, FUTURA, PROXIMA, VENCE_HOJE,
@@ -58,13 +61,26 @@ class TestMotorVacinal(unittest.TestCase):
             normalizar_whatsapp("98765-4321")
 
 
+PG_URL = os.getenv("TEST_DATABASE_URL")
+_sem_pg = unittest.skipUnless(PG_URL, "defina TEST_DATABASE_URL=postgresql://... para testar no PostgreSQL")
+
+
 class BaseDB(unittest.TestCase):
+    usar_postgres = False
+
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
-        self.db_path = Path(self.tmp.name) / "teste.db"
+        auth._falhas.clear()
+        if self.usar_postgres:
+            self.tmp = None
+            self.db_path = PG_URL
+            db.limpar_banco(PG_URL)
+        else:
+            self.tmp = tempfile.TemporaryDirectory()
+            self.db_path = Path(self.tmp.name) / "teste.db"
 
     def tearDown(self):
-        self.tmp.cleanup()
+        if self.tmp:
+            self.tmp.cleanup()
 
 
 class TestPerfis(BaseDB):
@@ -117,6 +133,11 @@ class TestPerfis(BaseDB):
         # FK do registro continua apontando para `criancas`
         db.excluir_crianca(2, db_path=self.db_path)
         self.assertEqual(db.registros_por_crianca(self.db_path), {})
+        # migração v2: perfis ganham dono (login); antigos ficam sem dono até haver um admin
+        self.assertTrue(all(p["dono_id"] is None for p in db.listar_perfis(self.db_path)))
+        with mock.patch.object(auth, "ITERACOES", 1000):
+            admin = auth.criar_admin_inicial("admin@x.com", "Admin", "Senha1234", self.db_path)
+        self.assertTrue(all(p["dono_id"] == admin["id"] for p in db.listar_perfis(self.db_path)))
 
 
 class TestAlertas(BaseDB):
@@ -177,6 +198,94 @@ class TestAlertas(BaseDB):
         self.assertEqual(r.erros, 2)
         planejados = alerta_service.planejar_alertas(self.hoje, "real", self.db_path)
         self.assertTrue(all(a.itens_a_enviar for a in planejados))
+
+
+class TestAutenticacao(BaseDB):
+    def setUp(self):
+        super().setUp()
+        self._patch = mock.patch.object(auth, "ITERACOES", 1000)  # hash rápido nos testes
+        self._patch.start()
+
+    def tearDown(self):
+        self._patch.stop()
+        super().tearDown()
+
+    def test_hash_e_verificacao(self):
+        h = auth.gerar_hash("Senha1234")
+        self.assertTrue(auth.verificar_hash("Senha1234", h))
+        self.assertFalse(auth.verificar_hash("senha1234", h))
+        self.assertFalse(auth.verificar_hash("x", "lixo"))
+        self.assertNotEqual(h, auth.gerar_hash("Senha1234"))  # sal aleatório
+
+    def test_admin_inicial_e_login(self):
+        self.assertTrue(auth.precisa_configurar_admin(self.db_path))
+        with mock.patch.dict(os.environ, {"ADMIN_EMAIL": "dono@x.com"}):
+            with self.assertRaises(auth.ErroAutenticacao):
+                auth.criar_admin_inicial("intruso@x.com", "X", "Senha1234", self.db_path)
+            admin = auth.criar_admin_inicial("Dono@X.com", "Dono", "Senha1234", self.db_path)
+        self.assertEqual(admin["papel"], "admin")
+        with self.assertRaises(auth.ErroAutenticacao):  # só uma vez
+            auth.criar_admin_inicial("dono@x.com", "Dono", "Senha1234", self.db_path)
+        self.assertEqual(auth.autenticar("dono@x.com", "Senha1234", self.db_path)["id"], admin["id"])
+        for email, senha in [("dono@x.com", "errada123"), ("naoexiste@x.com", "Senha1234")]:
+            with self.assertRaises(auth.ErroAutenticacao):
+                auth.autenticar(email, senha, self.db_path)
+
+    def test_validacoes_de_cadastro(self):
+        auth.cadastrar_usuario("a@x.com", "A", "Senha1234", db_path=self.db_path)
+        for email, nome, senha in [("a@x.com", "A", "Senha1234"),   # duplicado
+                                   ("b@x.com", "B", "curta1"),       # curta
+                                   ("b@x.com", "B", "somenteletras"),
+                                   ("invalido", "B", "Senha1234")]:
+            with self.assertRaises(auth.ErroAutenticacao):
+                auth.cadastrar_usuario(email, nome, senha, db_path=self.db_path)
+
+    def test_bloqueio_apos_tentativas(self):
+        auth.cadastrar_usuario("a@x.com", "A", "Senha1234", db_path=self.db_path)
+        for _ in range(auth.MAX_FALHAS):
+            with self.assertRaises(auth.ErroAutenticacao):
+                auth.autenticar("a@x.com", "errada123", self.db_path)
+        with self.assertRaisesRegex(auth.ErroAutenticacao, "Muitas tentativas"):
+            auth.autenticar("a@x.com", "Senha1234", self.db_path)  # mesmo com a senha certa
+
+    def test_trocar_senha(self):
+        uid = auth.cadastrar_usuario("a@x.com", "A", "Senha1234", db_path=self.db_path)
+        with self.assertRaises(auth.ErroAutenticacao):
+            auth.trocar_senha(uid, "errada", "Nova12345", self.db_path)
+        auth.trocar_senha(uid, "Senha1234", "Nova12345", self.db_path)
+        self.assertEqual(auth.autenticar("a@x.com", "Nova12345", self.db_path)["id"], uid)
+
+    def test_cada_responsavel_ve_so_seus_perfis(self):
+        admin = auth.criar_admin_inicial("adm@x.com", "Adm", "Senha1234", self.db_path)
+        ana = auth.cadastrar_usuario("ana@x.com", "Ana", "Senha1234", db_path=self.db_path)
+        bia = auth.cadastrar_usuario("bia@x.com", "Bia", "Senha1234", db_path=self.db_path)
+        pa = db.criar_perfil("Ana", dono_id=ana, db_path=self.db_path)
+        pb = db.criar_perfil("Bia", dono_id=bia, db_path=self.db_path)
+        u_ana = auth.recarregar(ana, self.db_path)
+        self.assertEqual([p["id"] for p in auth.perfis_do_usuario(u_ana, self.db_path)], [pa])
+        self.assertEqual({p["id"] for p in auth.perfis_do_usuario(admin, self.db_path)}, {pa, pb})
+        self.assertFalse(auth.pode_acessar_perfil(u_ana, db.obter_perfil(pb, self.db_path)))
+        self.assertTrue(auth.pode_acessar_perfil(admin, db.obter_perfil(pb, self.db_path)))
+        # excluir a conta não apaga o perfil: ele fica só para administradores
+        db.excluir_usuario(bia, self.db_path)
+        self.assertIsNone(db.obter_perfil(pb, self.db_path)["dono_id"])
+
+
+# --- Mesmos testes no PostgreSQL (rodam no CI; localmente, defina TEST_DATABASE_URL) ---
+@_sem_pg
+class TestPerfisPostgres(TestPerfis):
+    usar_postgres = True
+    test_migracao_banco_v1 = None  # migração de versões antigas existe só no SQLite
+
+
+@_sem_pg
+class TestAlertasPostgres(TestAlertas):
+    usar_postgres = True
+
+
+@_sem_pg
+class TestAutenticacaoPostgres(TestAutenticacao):
+    usar_postgres = True
 
 
 if __name__ == "__main__":

@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import calendar
 import json
+import os
 from dataclasses import asdict, dataclass
 from datetime import date, datetime, timedelta
 from functools import lru_cache
@@ -120,6 +121,22 @@ class DoseCronograma:
 
 
 # --- Utilidades de data -----------------------------------------------------
+def fuso_app():
+    """Fuso do app (APP_TZ, padrão America/Sao_Paulo). Servidores na nuvem rodam em UTC."""
+    from zoneinfo import ZoneInfo
+
+    return ZoneInfo(os.getenv("APP_TZ") or "America/Sao_Paulo")
+
+
+def agora_local() -> datetime:
+    return datetime.now(fuso_app()).replace(tzinfo=None)
+
+
+def hoje_local() -> date:
+    """Data de hoje no fuso do app (use no lugar de date.today())."""
+    return agora_local().date()
+
+
 def para_data(valor: Any) -> date:
     """Converte str ISO (AAAA-MM-DD), datetime ou date em ``date``."""
     if isinstance(valor, datetime):
@@ -142,7 +159,7 @@ def adicionar_meses(d: date, meses: int) -> date:
 
 def idade_formatada(data_nascimento: Any, hoje: Optional[date] = None) -> str:
     nasc = para_data(data_nascimento)
-    hoje = hoje or date.today()
+    hoje = hoje or hoje_local()
     if hoje < nasc:
         return "ainda não nasceu"
     meses = (hoje.year - nasc.year) * 12 + (hoje.month - nasc.month)
@@ -225,7 +242,7 @@ def calcular_cronograma(
     :param calendario: lista de ``DoseCalendario`` (padrão: JSON do projeto).
     """
     nasc = para_data(data_nascimento)
-    hoje = para_data(hoje) if hoje else date.today()
+    hoje = para_data(hoje) if hoje else hoje_local()
     registros = registros or {}
     calendario = list(calendario) if calendario is not None else carregar_calendario()
 

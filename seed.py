@@ -3,7 +3,12 @@
     python seed.py            # só popula se o banco estiver vazio
     python seed.py --reset    # apaga tudo e recria os dados fictícios
 
-Cria 2 perfis:
+Cria 3 contas de DEMONSTRAÇÃO (senha: Demo1234 — não use em produção):
+  • admin@example.com             — administrador (vê todos os perfis)
+  • mariana.souza@example.com     — dona do perfil "Família Souza"
+  • carlos.oliveira@example.com   — dono do perfil "Família Oliveira"
+
+e 2 perfis:
   • "Família Souza"    — 3 crianças (recém-nascida, 1 ano e 4 anos) + 1 vaga livre
   • "Família Oliveira" — 1 criança (4 meses)
 
@@ -16,7 +21,8 @@ import argparse
 from datetime import date, timedelta
 
 from database import db
-from services.vacina_service import adicionar_meses, calcular_cronograma, resumir_status
+from services import auth_service as auth
+from services.vacina_service import adicionar_meses, calcular_cronograma, hoje_local, resumir_status
 
 ATE_6_MESES = [
     "penta_d1", "vip_d1", "pneumo10_d1", "rota_d1", "menc_d1",
@@ -38,13 +44,19 @@ def _aplicar(crianca_id: int, nasc: date, vacina_ids: list[str], ubs: str, atras
         )
 
 
+SENHA_DEMO = "Demo1234"
+
+
 def popular(hoje: date | None = None) -> list[int]:
-    hoje = hoje or date.today()
+    hoje = hoje or hoje_local()
+    auth.cadastrar_usuario("admin@example.com", "Administrador (demo)", SENHA_DEMO, "admin")
+    u_mariana = auth.cadastrar_usuario("mariana.souza@example.com", "Mariana Souza", SENHA_DEMO)
+    u_carlos = auth.cadastrar_usuario("carlos.oliveira@example.com", "Carlos Oliveira", SENHA_DEMO)
 
     # ---------------- Perfil 1: Família Souza (3 crianças) -----------------
     p1 = db.criar_perfil(
         "Mariana Souza", whatsapp="11987650001", email="mariana.souza@example.com",
-        canal_preferido="Ambos", nome="Família Souza",
+        canal_preferido="Ambos", nome="Família Souza", dono_id=u_mariana,
     )
     # 1) Recém-nascida (30 dias): BCG aplicada; Hepatite B "Vence hoje".
     nasc = hoje - timedelta(days=30)
@@ -72,7 +84,7 @@ def popular(hoje: date | None = None) -> list[int]:
     # ---------------- Perfil 2: Família Oliveira (1 criança) ---------------
     p2 = db.criar_perfil(
         "Carlos Oliveira", whatsapp="21998760002", email=None,
-        canal_preferido="WhatsApp", nome="Família Oliveira",
+        canal_preferido="WhatsApp", nome="Família Oliveira", dono_id=u_carlos,
     )
     # 4) ~4 meses: Pneumo 10 D1 ATRASADA, doses dos 4 meses próximas.
     nasc = adicionar_meses(hoje, -4) + timedelta(days=5)
@@ -86,18 +98,25 @@ def popular(hoje: date | None = None) -> list[int]:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--reset", action="store_true", help="apaga todos os dados antes de popular")
+    parser.add_argument("--confirmo-apagar-banco-remoto", action="store_true",
+                        help="exigido para --reset quando DATABASE_URL aponta para PostgreSQL")
     args = parser.parse_args()
 
     caminho = db.inicializar_banco()
+    if args.reset and db.resolver_backend().tipo == "postgres" and not args.confirmo_apagar_banco_remoto:
+        parser.error(f"--reset apagaria TODOS os dados de {caminho}. "
+                     "Se é isso mesmo, repita com --confirmo-apagar-banco-remoto.")
     if args.reset:
         db.limpar_banco()
         print("Banco limpo.")
-    elif db.listar_perfis():
-        print(f"O banco {caminho} já possui perfis cadastrados. Use --reset para recriar os dados fictícios.")
+    elif db.listar_perfis() or db.contar_usuarios():
+        print(f"O banco {caminho} já possui dados. Use --reset para recriar os dados fictícios.")
         return
 
     popular()
-    print(f"Banco populado em: {caminho}\n")
+    print(f"Banco populado em: {caminho}")
+    print(f"Contas de demonstração (senha {SENHA_DEMO}): admin@example.com, "
+          "mariana.souza@example.com, carlos.oliveira@example.com\n")
     registros = db.registros_por_crianca()
     for p in db.listar_perfis():
         print(f"Perfil #{p['id']} {p['nome']} — {p['responsavel']} "

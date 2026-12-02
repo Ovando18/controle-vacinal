@@ -28,7 +28,7 @@ from dataclasses import asdict, dataclass, field
 from datetime import date, datetime, timedelta
 from typing import Any, Iterable, Optional, Protocol
 
-from services.vacina_service import DoseCalendario, calcular_cronograma, carregar_calendario, para_data
+from services.vacina_service import DoseCalendario, calcular_cronograma, carregar_calendario, hoje_local, para_data
 
 try:
     from dotenv import load_dotenv
@@ -297,7 +297,7 @@ class LeitorDemonstracao:
     modelo = "demonstração (sem IA)"
 
     def __init__(self, hoje: Optional[date] = None):
-        self.hoje = hoje or date.today()
+        self.hoje = hoje or hoje_local()
 
     def extrair(self, imagens, calendario, data_nascimento) -> dict:
         doses = []
@@ -355,7 +355,7 @@ def validar_leitura(
 ) -> ResultadoLeitura:
     """Normaliza a resposta da IA e aponta tudo que o usuário precisa revisar."""
     nasc = para_data(data_nascimento)
-    hoje = hoje or date.today()
+    hoje = hoje or hoje_local()
     calendario = calendario or carregar_calendario()
     ids_validos = {d.id for d in calendario}
     existentes = registros_existentes or {}
@@ -459,7 +459,7 @@ def validar_itens_confirmados(
     Retorna a lista de erros (vazia = pode gravar).
     """
     nasc = para_data(data_nascimento)
-    hoje = hoje or date.today()
+    hoje = hoje or hoje_local()
     ids_validos = {d.id for d in carregar_calendario()}
     erros: list[str] = []
     vistos: dict[str, int] = {}

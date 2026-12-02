@@ -17,6 +17,7 @@ import streamlit as st
 
 from database import db
 from services import AVISO_SAUDE, alerta_service
+from services import auth_service as auth
 from services.notifiers import CANAL_EMAIL, CANAL_WHATSAPP, criar_notificadores, dry_run_padrao
 from services.vacina_service import (
     APLICADA,
@@ -29,6 +30,7 @@ from services.vacina_service import (
     carregar_metadata_calendario,
     descrever_prazo,
     filtrar_pendencias,
+    hoje_local,
     idade_formatada,
 )
 from services.validacao import formatar_whatsapp, normalizar_email, normalizar_whatsapp
@@ -36,9 +38,17 @@ from services import leitura_carteira as lc
 from services.vacina_service import carregar_calendario
 
 st.set_page_config(page_title="Controle Vacinal Infantil", page_icon="💉", layout="wide")
-db.inicializar_banco()
+try:
+    db.inicializar_banco()
+except Exception as _exc:  # noqa: BLE001
+    st.error(f"Não foi possível conectar ao banco de dados ({db.get_db_path()}). "
+             "Confira DATABASE_URL nos Secrets/.env.")
+    st.caption(f"{type(_exc).__name__}: {str(_exc)[:300]}")
+    st.stop()
 
 PAGINAS = ["📊 Visão Geral", "📒 Cadernetas", "👨‍👩‍👧 Perfil", "🔔 Central de Alertas"]
+PAG_CONTA = "👤 Minha conta"
+PAG_USUARIOS = "🛡️ Usuários"
 DATA_BR = "%d/%m/%Y"
 MAX = db.MAX_CRIANCAS_POR_PERFIL
 
@@ -147,7 +157,7 @@ def salvar_novo_perfil(nome, resp, whats, email, canal) -> bool:
         st.error(msg)
     if erros:
         return False
-    novo = db.criar_perfil(resp, w, e, canal, nome=nome.strip() or None)
+    novo = db.criar_perfil(resp, w, e, canal, nome=nome.strip() or None, dono_id=usuario["id"])
     st.session_state["perfil_id"] = novo
     st.session_state["aba_ativa"] = ("vaga", 1)
     return True
@@ -209,7 +219,7 @@ def render_importacao_foto(crianca: dict) -> None:
             try:
                 with st.spinner("Lendo a carteira... (pode levar alguns segundos)"):
                     imagens = [lc.preparar_imagem(f.getvalue(), f.name) for f in (fotos or [])]
-                    leitor = lc.ClaudeLeitorCarteira() if usar_ia else lc.LeitorDemonstracao(min(hoje, date.today()))
+                    leitor = lc.ClaudeLeitorCarteira() if usar_ia else lc.LeitorDemonstracao(min(hoje, hoje_local()))
                     resultado = lc.ler_carteira(imagens, nasc, db.listar_registros(cid), crianca["nome"], leitor)
             except lc.ErroLeituraCarteira as exc:
                 st.error(str(exc))
@@ -247,7 +257,7 @@ def render_importacao_foto(crianca: dict) -> None:
             "Dose": st.column_config.SelectboxColumn("Dose", options=[SEM_DOSE, *rotulos.values()],
                                                      default=SEM_DOSE, width="large"),
             "Data de aplicação": st.column_config.DateColumn("Data de aplicação", format="DD/MM/YYYY",
-                                                             min_value=nasc, max_value=date.today()),
+                                                             min_value=nasc, max_value=hoje_local()),
             "Confiança": st.column_config.TextColumn("Confiança", width="small"),
             "Atenção": st.column_config.TextColumn("Atenção", width="large"),
             "Lote": st.column_config.TextColumn("Lote", width="small"),
@@ -302,9 +312,9 @@ def render_registro_manual(crianca: dict, cron: list[DoseCronograma]) -> None:
             format_func=lambda d: f"{STATUS_ICONES[d.status]} {d.nome_completo} ({d.idade_label})",
         )
         c1, c2 = st.columns(2)
-        data_ap = c1.date_input("Data de aplicação", value=min(hoje, date.today()), format="DD/MM/YYYY",
+        data_ap = c1.date_input("Data de aplicação", value=min(hoje, hoje_local()), format="DD/MM/YYYY",
                                 min_value=date.fromisoformat(crianca["data_nascimento"]),
-                                max_value=date.today(), key=f"data_ap_{cid}")
+                                max_value=hoje_local(), key=f"data_ap_{cid}")
         lote = c2.text_input("Lote", key=f"lote_{cid}")
         ubs = st.text_input("Unidade de saúde / UBS", key=f"ubs_{cid}")
         obs = st.text_input("Observação (opcional)", key=f"obs_{cid}")
@@ -329,11 +339,170 @@ def render_desfazer(crianca: dict, cron: list[DoseCronograma]) -> None:
         st.rerun()
 
 
+# --- Login ------------------------------------------------------------------
+def _entrar(u: dict) -> None:
+    st.session_state.clear()
+    st.session_state["usuario_id"] = u["id"]
+    st.rerun()
+
+
+def tela_acesso() -> None:
+    _, centro, _ = st.columns([1, 2, 1])
+    with centro:
+        st.title("💉 Controle Vacinal Infantil")
+        aviso_saude()
+        if auth.precisa_configurar_admin():
+            st.subheader("🛡️ Configuração inicial")
+            st.write("Ainda não existe nenhuma conta. Crie a conta de **administrador**: ela gerencia as "
+                     "contas dos responsáveis e tem acesso a todos os perfis.")
+            if auth.admin_email_configurado():
+                st.caption("Somente o e-mail definido em `ADMIN_EMAIL` pode criar esta conta.")
+            else:
+                st.warning("`ADMIN_EMAIL` não está definido: quem abrir o app primeiro poderá se tornar "
+                           "administrador. Em produção, defina `ADMIN_EMAIL` nos Secrets.")
+            with st.form("form_admin_inicial"):
+                nome = st.text_input("Seu nome")
+                email = st.text_input("E-mail")
+                senha = st.text_input("Senha (mín. 8 caracteres, letras e números)", type="password")
+                conf = st.text_input("Confirme a senha", type="password")
+                if st.form_submit_button("Criar administrador", type="primary"):
+                    if senha != conf:
+                        st.error("As senhas não conferem.")
+                    else:
+                        try:
+                            _entrar(auth.criar_admin_inicial(email, nome, senha))
+                        except auth.ErroAutenticacao as exc:
+                            st.error(str(exc))
+            return
+
+        abas_login = ["Entrar"] + (["Criar conta"] if auth.cadastro_aberto() else [])
+        guias = st.tabs(abas_login)
+        with guias[0]:
+            with st.form("form_login"):
+                email = st.text_input("E-mail")
+                senha = st.text_input("Senha", type="password")
+                if st.form_submit_button("Entrar", type="primary"):
+                    try:
+                        _entrar(auth.autenticar(email, senha))
+                    except auth.ErroAutenticacao as exc:
+                        st.error(str(exc))
+            if not auth.cadastro_aberto():
+                st.caption("Não tem conta? Peça ao administrador do sistema.")
+        if len(guias) > 1:
+            with guias[1]:
+                with st.form("form_cadastro"):
+                    nome = st.text_input("Seu nome")
+                    email = st.text_input("E-mail", key="cad_email")
+                    senha = st.text_input("Senha (mín. 8 caracteres, letras e números)", type="password",
+                                          key="cad_senha")
+                    conf = st.text_input("Confirme a senha", type="password")
+                    if st.form_submit_button("Criar conta", type="primary"):
+                        if senha != conf:
+                            st.error("As senhas não conferem.")
+                        else:
+                            try:
+                                auth.cadastrar_usuario(email, nome, senha)
+                                _entrar(auth.autenticar(email, senha))
+                            except auth.ErroAutenticacao as exc:
+                                st.error(str(exc))
+
+
+usuario = auth.recarregar(st.session_state["usuario_id"]) if st.session_state.get("usuario_id") else None
+if usuario is None:
+    st.session_state.pop("usuario_id", None)
+    tela_acesso()
+    st.stop()
+admin = auth.eh_admin(usuario)
+
+
+def pagina_minha_conta() -> None:
+    st.header("👤 Minha conta")
+    st.markdown(f"**{usuario['nome']}** · {usuario['email']} · "
+                f"{'Administrador' if admin else 'Responsável'}")
+    with st.form("form_nome"):
+        novo_nome = st.text_input("Nome", value=usuario["nome"])
+        if st.form_submit_button("Salvar nome") and novo_nome.strip():
+            db.atualizar_usuario(usuario["id"], nome=novo_nome.strip())
+            st.rerun()
+    st.subheader("Trocar senha")
+    with st.form("form_senha", clear_on_submit=True):
+        atual = st.text_input("Senha atual", type="password")
+        nova = st.text_input("Nova senha (mín. 8 caracteres, letras e números)", type="password")
+        conf = st.text_input("Confirme a nova senha", type="password")
+        if st.form_submit_button("Trocar senha", type="primary"):
+            if nova != conf:
+                st.error("As senhas não conferem.")
+            else:
+                try:
+                    auth.trocar_senha(usuario["id"], atual, nova)
+                    st.success("Senha alterada.")
+                except auth.ErroAutenticacao as exc:
+                    st.error(str(exc))
+
+
+def pagina_usuarios() -> None:
+    st.header("🛡️ Usuários")
+    st.caption("Cada responsável vê apenas os perfis dos quais é dono. Defina o dono de um perfil na página "
+               "**👨‍👩‍👧 Perfil**. Administradores veem todos os perfis.")
+    usuarios = db.listar_usuarios()
+    st.dataframe(pd.DataFrame([{
+        "Nome": u["nome"], "E-mail": u["email"],
+        "Papel": "Administrador" if u["papel"] == "admin" else "Responsável",
+        "Perfis": u["total_perfis"], "Último acesso": (u["ultimo_login"] or "—").replace("T", " "),
+    } for u in usuarios]), hide_index=True, width="stretch")
+
+    with st.expander("➕ Nova conta", expanded=False):
+        with st.form("form_nova_conta", clear_on_submit=True):
+            c1, c2 = st.columns(2)
+            nome = c1.text_input("Nome")
+            email = c2.text_input("E-mail")
+            papel = c1.selectbox("Papel", ["responsavel", "admin"],
+                                 format_func=lambda p: "Responsável" if p == "responsavel" else "Administrador")
+            if st.form_submit_button("Criar conta", type="primary"):
+                temporaria = auth.gerar_senha_temporaria()
+                try:
+                    auth.cadastrar_usuario(email, nome, temporaria, papel)
+                except auth.ErroAutenticacao as exc:
+                    st.error(str(exc))
+                else:
+                    st.success(f"Conta criada. Senha temporária (mostrada só agora): `{temporaria}` — "
+                               "envie ao responsável e peça para trocá-la em **Minha conta**.")
+
+    outros = [u for u in usuarios if u["id"] != usuario["id"]]
+    if outros:
+        with st.expander("✏️ Gerenciar conta"):
+            alvo_id = st.selectbox("Conta", [u["id"] for u in outros],
+                                   format_func=lambda i: next(f"{u['nome']} ({u['email']})" for u in outros if u["id"] == i))
+            alvo = next(u for u in outros if u["id"] == alvo_id)
+            c1, c2, c3 = st.columns(3)
+            novo_papel = c1.selectbox("Papel", ["responsavel", "admin"], index=0 if alvo["papel"] == "responsavel" else 1,
+                                      format_func=lambda p: "Responsável" if p == "responsavel" else "Administrador",
+                                      key=f"papel_{alvo_id}")
+            if c1.button("Salvar papel", key=f"btn_papel_{alvo_id}"):
+                db.atualizar_usuario(alvo_id, papel=novo_papel)
+                st.rerun()
+            if c2.button("Gerar nova senha", key=f"btn_reset_{alvo_id}"):
+                temporaria = auth.gerar_senha_temporaria()
+                auth.definir_senha(alvo_id, temporaria)
+                st.success(f"Nova senha temporária: `{temporaria}`")
+            if c3.checkbox("Confirmo a exclusão", key=f"conf_del_user_{alvo_id}"):
+                if c3.button("Excluir conta", type="primary", key=f"btn_del_user_{alvo_id}"):
+                    db.excluir_usuario(alvo_id)
+                    st.rerun()
+            if alvo["total_perfis"]:
+                st.caption(f"Ao excluir, os {alvo['total_perfis']} perfil(is) desta conta ficam visíveis só para "
+                           "administradores, até que você defina um novo dono.")
+
+
 # --- Perfis / dados ---------------------------------------------------------
-perfis = db.listar_perfis()
+perfis = auth.perfis_do_usuario(usuario)
 
 with st.sidebar:
     st.title("💉 Controle Vacinal")
+    st.caption(f"👤 {usuario['nome']}{' · 🛡️ admin' if admin else ''}")
+    if st.button("Sair", key="btn_sair"):
+        st.session_state.clear()
+        st.rerun()
     perfil = None
     if perfis:
         ids = [p["id"] for p in perfis]
@@ -346,11 +515,14 @@ with st.sidebar:
             st.session_state.pop("aba_ativa", None)
         st.session_state["perfil_id"] = perfil_id
         perfil = next(p for p in perfis if p["id"] == perfil_id)
-    pagina = st.radio("Navegação", PAGINAS, label_visibility="collapsed")
+    pagina = st.radio("Navegação", PAGINAS + [PAG_CONTA] + ([PAG_USUARIOS] if admin else []),
+                      label_visibility="collapsed")
     st.divider()
-    hoje = st.date_input("Data de referência", value=date.today(), format="DD/MM/YYYY",
+    hoje = st.date_input("Data de referência", value=hoje_local(), format="DD/MM/YYYY",
                          help="Altere para simular o painel e os alertas em outra data.")
     st.caption(f"Modo de alertas (.env): **{'🧪 Simulação (dry-run)' if dry_run_padrao() else '📤 Envio REAL'}**")
+    if admin:
+        st.caption(f"Banco: {db.get_db_path()}")
     meta = carregar_metadata_calendario()
     if meta.get("aviso_revisao"):
         with st.expander("ℹ️ Sobre o calendário"):
@@ -359,11 +531,19 @@ with st.sidebar:
 
 aviso_saude()
 
+if pagina in (PAG_CONTA, PAG_USUARIOS):
+    if pagina == PAG_CONTA:
+        pagina_minha_conta()
+    else:
+        pagina_usuarios()
+    aviso_saude(rodape=True)
+    st.stop()
+
 # Primeiro acesso: nenhum perfil cadastrado.
 if perfil is None:
     st.header("👨‍👩‍👧 Crie o primeiro perfil")
     st.write(f"Um perfil reúne o responsável, os contatos para alerta e até **{MAX} crianças**, "
-             "cada uma com sua caderneta em uma aba. Para dados de exemplo, rode `python seed.py`.")
+             "cada uma com sua caderneta em uma aba.")
     with st.form("form_primeiro_perfil"):
         dados = form_perfil("primeiro")
         if st.form_submit_button("Criar perfil", type="primary") and salvar_novo_perfil(*dados):
@@ -438,7 +618,7 @@ if pagina == PAGINAS[0]:
         ]), hide_index=True, width="stretch")
 
     if len(perfis) > 1:
-        with st.expander("🌐 Todos os perfis"):
+        with st.expander("🌐 Todos os perfis" if admin else "🌐 Todos os meus perfis"):
             todas = db.listar_criancas()
             linhas = []
             for p in perfis:
@@ -501,7 +681,7 @@ elif pagina == PAGINAS[1]:
                 c1, c2 = st.columns(2)
                 novo_nome = c1.text_input("Nome", value=crianca["nome"], key=f"ed_nome_{cid}")
                 nova_nasc = c2.date_input("Data de nascimento", value=date.fromisoformat(crianca["data_nascimento"]),
-                                          min_value=date(2000, 1, 1), max_value=date.today(),
+                                          min_value=date(2000, 1, 1), max_value=hoje_local(),
                                           format="DD/MM/YYYY", key=f"ed_nasc_{cid}")
                 if st.form_submit_button("Salvar"):
                     if not novo_nome.strip():
@@ -525,8 +705,8 @@ elif pagina == PAGINAS[1]:
         with st.form(f"form_vaga_{perfil['id']}_{slot}", clear_on_submit=True):
             c1, c2 = st.columns(2)
             nome = c1.text_input("Nome da criança *", key=f"vaga_nome_{slot}")
-            nasc = c2.date_input("Data de nascimento *", value=hoje if hoje <= date.today() else date.today(),
-                                 min_value=date(2000, 1, 1), max_value=date.today(),
+            nasc = c2.date_input("Data de nascimento *", value=hoje if hoje <= hoje_local() else hoje_local(),
+                                 min_value=date(2000, 1, 1), max_value=hoje_local(),
                                  format="DD/MM/YYYY", key=f"vaga_nasc_{slot}")
             if st.form_submit_button("Incluir criança", type="primary"):
                 if not nome.strip():
@@ -577,6 +757,19 @@ elif pagina == PAGINAS[2]:
                 st.success("Perfil atualizado.")
                 st.rerun()
 
+        if admin:
+            contas = db.listar_usuarios()
+            opcoes = [None] + [u["id"] for u in contas]
+            rotulo = {u["id"]: f"{u['nome']} ({u['email']})" for u in contas}
+            dono = st.selectbox("🔑 Conta com acesso a este perfil", opcoes,
+                                index=opcoes.index(perfil.get("dono_id")) if perfil.get("dono_id") in opcoes else 0,
+                                format_func=lambda i: rotulo.get(i, "— somente administradores —"),
+                                key=f"dono_{perfil['id']}")
+            if dono != perfil.get("dono_id"):
+                db.atualizar_perfil(perfil["id"], dono_id=dono)
+                st.toast("Acesso ao perfil atualizado.", icon="🔑")
+                st.rerun()
+
         st.markdown(f"**Crianças do perfil ({len(criancas)}/{MAX})**")
         if criancas:
             st.dataframe(pd.DataFrame([{
@@ -610,20 +803,28 @@ elif pagina == PAGINAS[3]:
                "vacinas de todas as suas crianças. Cada dose gera aviso ao entrar na janela de alerta, quando "
                "chega a data recomendada, no último dia do prazo e semanalmente se atrasar.")
 
-    notifs = criar_notificadores()
-    c1, c2, c3 = st.columns(3)
-    c1.metric("Modo padrão (.env)", "Simulação" if dry_run_padrao() else "REAL")
-    for col, canal in ((c2, CANAL_WHATSAPP), (c3, CANAL_EMAIL)):
-        ok, faltando = notifs[canal].configurado()
-        extra = f" ({notifs[canal].config.provedor})" if canal == CANAL_WHATSAPP else ""
-        col.metric(f"{canal}{extra}", "Configurado" if ok else "Sem credenciais")
-        if not ok:
-            col.caption("Faltando: " + ", ".join(faltando))
+    if admin:
+        notifs = criar_notificadores()
+        c1, c2, c3 = st.columns(3)
+        c1.metric("Modo padrão (.env)", "Simulação" if dry_run_padrao() else "REAL")
+        for col, canal in ((c2, CANAL_WHATSAPP), (c3, CANAL_EMAIL)):
+            ok, faltando = notifs[canal].configurado()
+            extra = f" ({notifs[canal].config.provedor})" if canal == CANAL_WHATSAPP else ""
+            col.metric(f"{canal}{extra}", "Configurado" if ok else "Sem credenciais")
+            if not ok:
+                col.caption("Faltando: " + ", ".join(faltando))
 
-    escopo = st.radio("Escopo", [f"Perfil ativo ({perfil['nome']})", "Todos os perfis"], horizontal=True)
-    escopo_id = perfil["id"] if escopo.startswith("Perfil ativo") else None
+    escopo_id = perfil["id"]
+    if admin:
+        escopo = st.radio("Escopo", [f"Perfil ativo ({perfil['nome']})", "Todos os perfis"], horizontal=True)
+        escopo_id = perfil["id"] if escopo.startswith("Perfil ativo") else None
 
-    aba_prev, aba_exec, aba_log = st.tabs(["👀 Pré-visualização", "▶️ Executar rotina", "📜 Histórico (log_alertas)"])
+    if admin:
+        aba_prev, aba_exec, aba_log = st.tabs(["👀 Pré-visualização", "▶️ Executar rotina",
+                                               "📜 Histórico (log_alertas)"])
+    else:
+        aba_prev, aba_log = st.tabs(["👀 Pré-visualização", "📜 Histórico (log_alertas)"])
+        aba_exec = None
 
     with aba_prev:
         planejados = alerta_service.planejar_alertas(hoje, "dry-run" if dry_run_padrao() else "real",
@@ -645,24 +846,25 @@ elif pagina == PAGINAS[3]:
                     st.markdown(f"**Assunto:** {a.assunto}")
                 st.code(a.mensagem, language=None, wrap_lines=True)
 
-    with aba_exec:
-        st.markdown("Executa a mesma rotina do agendador diário: varre pendências, ignora o que já foi "
-                    "notificado (chave de idempotência) e grava o resultado em `log_alertas`.")
-        modo_exec = st.radio("Modo de execução", ["Simulação (dry-run)", "Envio real (usa credenciais do .env)"],
-                             index=0, horizontal=True)
-        real = modo_exec.startswith("Envio real")
-        confirmado = True
-        if real:
-            st.warning("As mensagens serão enviadas de verdade aos responsáveis.")
-            confirmado = st.checkbox("Confirmo o envio real")
-        if st.button("Executar rotina de alertas", type="primary", disabled=not confirmado):
-            with st.spinner("Processando..."):
-                rel = alerta_service.executar_rotina(hoje=hoje, dry_run=not real, perfil_id=escopo_id)
-            st.success(rel.resumo())
-            for linha in rel.detalhes:
-                st.write(linha)
-            if not rel.detalhes:
-                st.info("Nada novo para enviar — alertas desta janela já foram registrados.")
+    if aba_exec is not None:
+        with aba_exec:
+            st.markdown("Executa a mesma rotina do agendador diário: varre pendências, ignora o que já foi "
+                        "notificado (chave de idempotência) e grava o resultado em `log_alertas`.")
+            modo_exec = st.radio("Modo de execução", ["Simulação (dry-run)", "Envio real (usa credenciais do .env)"],
+                                 index=0, horizontal=True)
+            real = modo_exec.startswith("Envio real")
+            confirmado = True
+            if real:
+                st.warning("As mensagens serão enviadas de verdade aos responsáveis.")
+                confirmado = st.checkbox("Confirmo o envio real")
+            if st.button("Executar rotina de alertas", type="primary", disabled=not confirmado):
+                with st.spinner("Processando..."):
+                    rel = alerta_service.executar_rotina(hoje=hoje, dry_run=not real, perfil_id=escopo_id)
+                st.success(rel.resumo())
+                for linha in rel.detalhes:
+                    st.write(linha)
+                if not rel.detalhes:
+                    st.info("Nada novo para enviar — alertas desta janela já foram registrados.")
 
     with aba_log:
         log = db.listar_log_alertas(perfil_id=escopo_id)
